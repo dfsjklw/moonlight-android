@@ -1,21 +1,57 @@
 package com.limelight.ui;
 
-import android.annotation.TargetApi;
 import android.content.Context;
 import android.util.AttributeSet;
 import android.view.KeyEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
-public class StreamView extends SurfaceView {
+public class StreamView extends SurfaceView implements StreamDisplay, SurfaceHolder.Callback {
     private double desiredAspectRatio;
     private InputCallbacks inputCallbacks;
+    private SurfaceCallback surfaceCallback;
+    private boolean holderCallbackRegistered;
 
     public void setDesiredAspectRatio(double aspectRatio) {
         this.desiredAspectRatio = aspectRatio;
+        requestLayout();
     }
 
     public void setInputCallbacks(InputCallbacks callbacks) {
         this.inputCallbacks = callbacks;
+    }
+
+    @Override
+    public void setSurfaceCallback(SurfaceCallback callback) {
+        this.surfaceCallback = callback;
+
+        // Register lazily so we never receive surface callbacks before the owner
+        // has finished initializing (the owner calls this after the decoder exists).
+        if (!holderCallbackRegistered) {
+            holderCallbackRegistered = true;
+            getHolder().addCallback(this);
+        }
+    }
+
+    @Override
+    public Surface getSurface() {
+        return getHolder().getSurface();
+    }
+
+    @Override
+    public boolean isSurfaceValid() {
+        return getHolder().getSurface() != null && getHolder().getSurface().isValid();
+    }
+
+    @Override
+    public void setFixedSize(int width, int height) {
+        getHolder().setFixedSize(width, height);
+    }
+
+    @Override
+    public android.view.View getView() {
+        return this;
     }
 
     public StreamView(Context context) {
@@ -78,8 +114,24 @@ public class StreamView extends SurfaceView {
         return super.onKeyPreIme(keyCode, event);
     }
 
-    public interface InputCallbacks {
-        boolean handleKeyUp(KeyEvent event);
-        boolean handleKeyDown(KeyEvent event);
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        if (surfaceCallback != null) {
+            surfaceCallback.onSurfaceCreated(holder.getSurface());
+        }
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        if (surfaceCallback != null) {
+            surfaceCallback.onSurfaceChanged(holder.getSurface(), width, height);
+        }
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        if (surfaceCallback != null) {
+            surfaceCallback.onSurfaceDestroyed(holder.getSurface());
+        }
     }
 }

@@ -116,6 +116,8 @@
     <string name="title_checkbox_stretch_video"> 将画面拉伸至全屏 </string>
     <string name="title_checkbox_disable_warnings"> 禁用错误提示 </string>
     <string name="summary_checkbox_disable_warnings"> 串流中禁用连接错误提示 </string>
+    <string name="title_portrait_stream">竖屏串流</string>
+    <string name="summary_portrait_stream">锁定竖屏，按主机帧比例居中裁剪出竖屏区域后等比缩放显示（可能保留黑边）。该模式下会关闭 HDR 与虚拟手柄。</string>
     <string name="title_checkbox_enable_pip">启用画中画观察模式</string>
     <string name="summary_checkbox_enable_pip">允许多任务时观看串流画面（但不操作）</string>
     <string name="category_audio_settings"> 音频设置 </string>
@@ -124,6 +126,13 @@
     <string name="category_input_settings">输入设置</string>
     <string name="title_checkbox_touchscreen_trackpad">将触控屏作为触控板使用</string>
     <string name="summary_checkbox_touchscreen_trackpad">如果启用，则将触控屏作为触控板使用。 如果禁止，则触控屏直接控制鼠标光标。</string>
+    <string name="title_touch_mode">触屏模式</string>
+    <string name="summary_touch_mode">触控板：像笔记本触控板一样移动光标。直接触控：光标直接跟随手指位置。原生多点触控：向主机发送真实触摸事件（需主机支持）。</string>
+    <string name="touch_mode_trackpad">触控板</string>
+    <string name="touch_mode_direct">直接触控</string>
+    <string name="touch_mode_native">原生多点触控</string>
+    <string name="portrait_mode_osc_disabled">竖屏串流：已自动关闭虚拟手柄</string>
+    <string name="portrait_mode_hdr_disabled">竖屏串流：已自动关闭 HDR</string>
     <string name="title_checkbox_multi_controller"> 自动检测手柄 </string>
     <string name="summary_checkbox_multi_controller"> 禁用此项所有手柄将视为一个手柄 </string>
     <string name="title_checkbox_vibrate_fallback"> 用设备震动模拟游戏震动效果 </string>

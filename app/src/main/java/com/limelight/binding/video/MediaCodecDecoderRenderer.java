@@ -35,7 +35,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.util.Range;
 import android.view.Choreographer;
-import android.view.SurfaceHolder;
+import android.view.Surface;
 
 public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements Choreographer.FrameCallback {
 
@@ -66,8 +66,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private byte optimalSlicesPerFrame;
     private boolean refFrameInvalidationActive;
     private int initialWidth, initialHeight;
+    private volatile int videoWidth, videoHeight;
+    private volatile VideoSizeListener videoSizeListener;
     private int videoFormat;
-    private SurfaceHolder renderTarget;
+    private Surface renderTarget;
     private volatile boolean stopping;
     private CrashListener crashListener;
     private boolean reportedCrash;
@@ -269,8 +271,68 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return decoderInfo;
     }
 
-    public void setRenderTarget(SurfaceHolder renderTarget) {
+    public void setRenderTarget(Surface renderTarget) {
         this.renderTarget = renderTarget;
+    }
+
+    public interface VideoSizeListener {
+        void onVideoSizeChanged(int width, int height);
+    }
+
+    public void setVideoSizeListener(VideoSizeListener listener) {
+        videoSizeListener = listener;
+
+        // The output format may already have been parsed before the listener was
+        // registered, so deliver the last known size immediately.
+        if (listener != null && videoWidth > 0 && videoHeight > 0) {
+            listener.onVideoSizeChanged(videoWidth, videoHeight);
+        }
+    }
+
+    private void updateVideoSizeFromFormat(MediaFormat format) {
+        if (format == null) {
+            return;
+        }
+
+        int width = 0;
+        int height = 0;
+        try {
+            if (format.containsKey(MediaFormat.KEY_WIDTH)) {
+                width = format.getInteger(MediaFormat.KEY_WIDTH);
+            }
+            if (format.containsKey(MediaFormat.KEY_HEIGHT)) {
+                height = format.getInteger(MediaFormat.KEY_HEIGHT);
+            }
+
+            // Hardware decoders often report padded buffer dimensions (for example
+            // 1920x1088 for a 1920x1080 stream). Prefer the crop rectangle, which is
+            // the actual visible picture size used for aspect-ratio calculations.
+            if (format.containsKey("crop-left") && format.containsKey("crop-right") &&
+                    format.containsKey("crop-top") && format.containsKey("crop-bottom")) {
+                int cropWidth = format.getInteger("crop-right") - format.getInteger("crop-left") + 1;
+                int cropHeight = format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1;
+                if (cropWidth > 0 && cropHeight > 0) {
+                    width = cropWidth;
+                    height = cropHeight;
+                }
+            }
+        } catch (RuntimeException e) {
+            LimeLog.warning("Unable to read video size from format: " + e);
+            return;
+        }
+
+        if (width <= 0 || height <= 0 || (width == videoWidth && height == videoHeight)) {
+            return;
+        }
+
+        videoWidth = width;
+        videoHeight = height;
+        LimeLog.info("Video size is now " + width + "x" + height);
+
+        VideoSizeListener listener = videoSizeListener;
+        if (listener != null) {
+            listener.onVideoSizeChanged(width, height);
+        }
     }
 
     public MediaCodecDecoderRenderer(Activity activity, PreferenceConfiguration prefs,
@@ -516,7 +578,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         LimeLog.info("Configuring with format: "+format);
 
-        videoDecoder.configure(format, renderTarget.getSurface(), null, 0);
+        videoDecoder.configure(format, renderTarget, null, 0);
 
         configuredFormat = format;
 
@@ -1092,6 +1154,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     LimeLog.info("Output format changed");
                                     outputFormat = videoDecoder.getOutputFormat();
                                     LimeLog.info("New output format: " + outputFormat);
+                                    updateVideoSizeFromFormat(outputFormat);
                                     break;
                                 default:
                                     break;

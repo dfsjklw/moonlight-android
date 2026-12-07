@@ -30,6 +30,8 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.GameGestures;
+import com.limelight.ui.StreamDisplay;
+import com.limelight.ui.StreamTextureView;
 import com.limelight.ui.StreamView;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.ServerHelper;
@@ -50,6 +52,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Matrix;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.hardware.input.InputManager;
@@ -60,15 +63,17 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
+import android.util.DisplayMetrics;
 import android.util.Rational;
 import android.view.Display;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
-import android.view.SurfaceHolder;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.View.OnGenericMotionListener;
 import android.view.View.OnSystemUiVisibilityChangeListener;
 import android.view.View.OnTouchListener;
@@ -88,9 +93,9 @@ import java.security.cert.X509Certificate;
 import java.util.Locale;
 
 
-public class Game extends Activity implements SurfaceHolder.Callback,
+public class Game extends Activity implements StreamDisplay.SurfaceCallback,
         OnGenericMotionListener, OnTouchListener, NvConnectionListener, EvdevListener,
-        OnSystemUiVisibilityChangeListener, GameGestures, StreamView.InputCallbacks,
+        OnSystemUiVisibilityChangeListener, GameGestures, StreamDisplay.InputCallbacks,
         PerfOverlayListener, UsbDriverService.UsbDriverStateListener, View.OnKeyListener {
     private int lastButtonState = 0;
 
@@ -136,7 +141,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private boolean cursorVisible = false;
     private boolean waitingForAllModifiersUp = false;
     private int specialKeyCode = KeyEvent.KEYCODE_UNKNOWN;
-    private StreamView streamView;
+    private View streamView;
+    private StreamDisplay streamDisplay;
+    private FrameLayout gameRoot;
+    private FrameLayout streamContainer;
+    private boolean portraitStream;
+    private int videoFrameWidth;
+    private int videoFrameHeight;
+    private Boolean hostSupportsTouch;
     private long lastAbsTouchUpTime = 0;
     private long lastAbsTouchDownTime = 0;
     private float lastAbsTouchUpX, lastAbsTouchUpY;
@@ -208,19 +220,39 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         // Change volume button behavior
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
+        // Read the stream preferences before inflating the content, so the activity
+        // window is created with the correct orientation from the start. Requesting
+        // portrait after the window already exists can make ZUI create a magic window.
+        prefConfig = PreferenceConfiguration.readPreferences(this);
+        tombstonePrefs = Game.this.getSharedPreferences("DecoderTombstone", 0);
+
+        // Portrait streaming locks the activity to portrait and crops the video to the
+        // host frame's portrait area. It needs the TextureView render path because the
+        // oversized video view must be clipped by its container. HDR and the on-screen
+        // controls cannot be used in this mode, so they are disabled.
+        portraitStream = prefConfig.portraitStream;
+        videoFrameWidth = prefConfig.width;
+        videoFrameHeight = prefConfig.height;
+        if (portraitStream) {
+            if (prefConfig.enableHdr) {
+                prefConfig.enableHdr = false;
+                Toast.makeText(this, R.string.portrait_mode_hdr_disabled, Toast.LENGTH_LONG).show();
+            }
+
+            if (prefConfig.onscreenController) {
+                prefConfig.onscreenController = false;
+                Toast.makeText(this, R.string.portrait_mode_osc_disabled, Toast.LENGTH_LONG).show();
+            }
+        }
+
+        setPreferredOrientationForCurrentDisplay();
+
         // Inflate the content
         setContentView(R.layout.activity_game);
 
         // Start the spinner
         spinner = SpinnerDialog.displayDialog(this, getResources().getString(R.string.conn_establishing_title),
                 getResources().getString(R.string.conn_establishing_msg), true);
-
-        // Read the stream preferences
-        prefConfig = PreferenceConfiguration.readPreferences(this);
-        tombstonePrefs = Game.this.getSharedPreferences("DecoderTombstone", 0);
-
-        // Enter landscape unless we're on a square screen
-        setPreferredOrientationForCurrentDisplay();
 
         if (prefConfig.stretchVideo || shouldIgnoreInsetsForResolution(prefConfig.width, prefConfig.height)) {
             // Allow the activity to layout under notches if the fill-screen option
@@ -235,11 +267,34 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
         }
 
-        // Listen for non-touch events on the game surface
-        streamView = findViewById(R.id.surfaceView);
+        // Create the view that will receive decoded video frames. Portrait streaming uses
+        // a TextureView because the video view is oversized and clipped by its container.
+        gameRoot = findViewById(R.id.gameRoot);
+        streamContainer = findViewById(R.id.streamContainer);
+        streamDisplay = portraitStream ? new StreamTextureView(this) : new StreamView(this);
+        streamView = streamDisplay.getView();
+        streamView.setFocusable(true);
+        streamView.setFocusableInTouchMode(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            streamView.setFocusedByDefault(true);
+            streamView.setDefaultFocusHighlightEnabled(false);
+        }
         streamView.setOnGenericMotionListener(this);
         streamView.setOnKeyListener(this);
-        streamView.setInputCallbacks(this);
+        streamDisplay.setInputCallbacks(this);
+        streamContainer.addView(streamView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER));
+        streamView.requestFocus();
+
+        // The window size is not known until the first layout pass completes
+        gameRoot.post(new Runnable() {
+            @Override
+            public void run() {
+                updateGameRootLayout();
+            }
+        });
 
         // Listen for touch events on the background touch view to enable trackpad mode
         // to work on areas outside of the StreamView itself. We use a separate View
@@ -272,7 +327,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         performanceOverlayView = findViewById(R.id.performanceOverlay);
 
-        inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(this, this);
+        inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(this, streamView, this);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             streamView.setOnCapturedPointerListener(new View.OnCapturedPointerListener() {
@@ -393,6 +448,31 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 glPrefs.glRenderer,
                 this);
 
+        // The host may encode at a different resolution than the one we requested.
+        // Portrait cropping is derived from the real frame size, so update the layout
+        // when the decoder reports it.
+        decoderRenderer.setVideoSizeListener(new MediaCodecDecoderRenderer.VideoSizeListener() {
+            @Override
+            public void onVideoSizeChanged(final int width, final int height) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (width <= 0 || height <= 0) {
+                            return;
+                        }
+                        if (width == videoFrameWidth && height == videoFrameHeight) {
+                            return;
+                        }
+                        videoFrameWidth = width;
+                        videoFrameHeight = height;
+                        if (portraitStream) {
+                            updateGameRootLayout();
+                        }
+                    }
+                });
+            }
+        });
+
         // Don't stream HDR if the decoder can't support it
         if (willStreamHdr && !decoderRenderer.isHevcMain10Hdr10Supported() && !decoderRenderer.isAv1Main10Supported()) {
             willStreamHdr = false;
@@ -494,20 +574,20 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         // Initialize touch contexts
         for (int i = 0; i < touchContextMap.length; i++) {
-            if (!prefConfig.touchscreenTrackpad) {
-                touchContextMap[i] = new AbsoluteTouchContext(conn, i, streamView);
-            }
-            else {
+            if (prefConfig.touchMode == PreferenceConfiguration.TouchMode.TRACKPAD) {
                 touchContextMap[i] = new RelativeTouchContext(conn, i,
                         REFERENCE_HORIZ_RES, REFERENCE_VERT_RES,
                         streamView, prefConfig);
+            }
+            else {
+                touchContextMap[i] = new AbsoluteTouchContext(conn, i, streamView);
             }
         }
 
         if (prefConfig.onscreenController) {
             // create virtual onscreen controller
             virtualController = new VirtualController(controllerHandler,
-                    (FrameLayout)streamView.getParent(),
+                    gameRoot,
                     this);
             virtualController.refreshLayout();
             virtualController.show();
@@ -532,10 +612,193 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         // The connection will be started when the surface gets created
-        streamView.getHolder().addCallback(this);
+        streamDisplay.setSurfaceCallback(this);
+    }
+
+    /**
+     * Applies the configured portrait rotation to the video view only. The rest of the
+     * streaming UI (overlays, on-screen controls) always stays in the normal orientation.
+     * The video is laid out for the rotated orientation and then rotated around its center
+     * so that its bounding box fits the window.
+     */
+    private void updateGameRootLayout() {
+        if (gameRoot == null || streamView == null) {
+            return;
+        }
+
+        View parent = (View) gameRoot.getParent();
+        if (parent == null) {
+            return;
+        }
+
+        DisplayMetrics metrics = new DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
+
+        int width = parent.getWidth() > 0 ? parent.getWidth() : metrics.widthPixels;
+        int height = parent.getHeight() > 0 ? parent.getHeight() : metrics.heightPixels;
+
+        // The streaming UI always fills the window; only the video container is sized.
+        FrameLayout.LayoutParams rootParams = (FrameLayout.LayoutParams) gameRoot.getLayoutParams();
+        rootParams.width = FrameLayout.LayoutParams.MATCH_PARENT;
+        rootParams.height = FrameLayout.LayoutParams.MATCH_PARENT;
+        rootParams.gravity = Gravity.CENTER;
+        gameRoot.setLayoutParams(rootParams);
+        gameRoot.setRotation(0.0f);
+
+        FrameLayout.LayoutParams containerParams = (FrameLayout.LayoutParams) streamContainer.getLayoutParams();
+        FrameLayout.LayoutParams videoParams = (FrameLayout.LayoutParams) streamView.getLayoutParams();
+
+        if (portraitStream) {
+            double frameAspect = (double) videoFrameWidth / (double) videoFrameHeight;
+            if (!(frameAspect > 0)) {
+                frameAspect = 16.0 / 9.0;
+            }
+
+            // Crop the largest centered portrait region of the real video frame. A 16:9
+            // frame becomes 9:16, a 16:10 frame becomes 10:16, and a frame that is
+            // already portrait is left uncropped.
+            double cropAspect = Math.min(frameAspect, 1.0 / frameAspect);
+            double cropWidth = videoFrameHeight * cropAspect;
+            double cropHeight = videoFrameHeight;
+            if (cropWidth > videoFrameWidth) {
+                cropWidth = videoFrameWidth;
+            }
+            if (cropWidth <= 0 || cropHeight <= 0) {
+                return;
+            }
+
+            // When "stretch video to full-screen" is enabled, map the cropped portrait
+            // region onto the whole window with independent X/Y scales. Otherwise scale
+            // uniformly to fit and leave black bars where the aspect ratios differ.
+            containerParams.gravity = Gravity.CENTER;
+            streamContainer.setClipChildren(true);
+            streamContainer.setClipToPadding(true);
+
+            if (prefConfig.stretchVideo) {
+                double scaleX = width / cropWidth;
+                double scaleY = height / cropHeight;
+
+                containerParams.width = FrameLayout.LayoutParams.MATCH_PARENT;
+                containerParams.height = FrameLayout.LayoutParams.MATCH_PARENT;
+
+                videoParams.width = Math.max(1, (int) Math.round(videoFrameWidth * scaleX));
+                videoParams.height = Math.max(1, (int) Math.round(videoFrameHeight * scaleY));
+            }
+            else {
+                double scale = Math.min(width / cropWidth, height / cropHeight);
+                int displayWidth = Math.max(1, (int) Math.round(cropWidth * scale));
+                int displayHeight = Math.max(1, (int) Math.round(cropHeight * scale));
+
+                containerParams.width = displayWidth;
+                containerParams.height = displayHeight;
+
+                videoParams.width = Math.max(1, (int) Math.round(videoFrameWidth * scale));
+                videoParams.height = Math.max(1, (int) Math.round(videoFrameHeight * scale));
+            }
+
+            streamContainer.setLayoutParams(containerParams);
+
+            // The video view is the whole frame scaled and centered in the container.
+            // The container clips out everything except the centered portrait crop.
+            // Touch coordinates remain in full-frame space, because the view's local
+            // coordinates are frame coordinates.
+            videoParams.gravity = Gravity.CENTER;
+            streamView.setLayoutParams(videoParams);
+            streamView.setRotation(0.0f);
+
+            // Use the exact layout size instead of the aspect-ratio measurement
+            streamDisplay.setDesiredAspectRatio(0);
+        }
+        else {
+            containerParams.width = FrameLayout.LayoutParams.MATCH_PARENT;
+            containerParams.height = FrameLayout.LayoutParams.MATCH_PARENT;
+            containerParams.gravity = Gravity.CENTER;
+            streamContainer.setLayoutParams(containerParams);
+            streamContainer.setClipChildren(false);
+            streamContainer.setClipToPadding(false);
+
+            videoParams.width = FrameLayout.LayoutParams.MATCH_PARENT;
+            videoParams.height = FrameLayout.LayoutParams.MATCH_PARENT;
+            videoParams.gravity = Gravity.CENTER;
+            streamView.setLayoutParams(videoParams);
+            streamView.setRotation(0.0f);
+
+            if (prefConfig.stretchVideo) {
+                streamDisplay.setDesiredAspectRatio(0);
+            }
+            else {
+                streamDisplay.setDesiredAspectRatio((double) prefConfig.width / (double) prefConfig.height);
+            }
+        }
+    }
+
+    /**
+     * Returns the coordinates passed to the touch contexts. They are in video-view
+     * local space, which for portrait streaming is also full-frame space.
+     */
+    private float[] getTouchPointForContext(View touchedView, float x, float y) {
+        return mapPointToStreamView(touchedView, x, y);
+    }
+
+    /**
+     * Maps a point in the touched view's coordinate space into the video view's
+     * coordinate space. This is required for touches that land on the background
+     * view (letterbox area), because it is not a child of the video container.
+     */
+    private float[] mapPointToStreamView(View touchedView, float x, float y) {
+        if (touchedView == streamView) {
+            return new float[] { x, y };
+        }
+
+        View container = (View) streamView.getParent();
+        float[] point = new float[] {
+                x - (container != null ? container.getLeft() : 0) - streamView.getLeft(),
+                y - (container != null ? container.getTop() : 0) - streamView.getTop()
+        };
+
+        if (!streamView.getMatrix().isIdentity()) {
+            Matrix inverse = new Matrix();
+            if (streamView.getMatrix().invert(inverse)) {
+                inverse.mapPoints(point);
+            }
+        }
+
+        return point;
+    }
+
+    /**
+     * Sends a finger event as a native touch event if the host supports it.
+     * Results are cached so an unsupported host only costs one failed attempt.
+     */
+    private boolean trySendNativeTouchEvent(View view, MotionEvent event) {
+        // Don't probe the host before the connection is fully established, and don't
+        // cache a negative result from a pre-connection attempt.
+        if (!connected) {
+            return false;
+        }
+
+        if (hostSupportsTouch != null && !hostSupportsTouch) {
+            return false;
+        }
+
+        if (!trySendTouchEvent(view, event)) {
+            LimeLog.info("Host does not support native touch events; falling back to mouse emulation");
+            hostSupportsTouch = false;
+            return false;
+        }
+
+        hostSupportsTouch = true;
+        return true;
     }
 
     private void setPreferredOrientationForCurrentDisplay() {
+        // Portrait streaming always locks the activity to portrait, regardless of the
+        // physical panel orientation or the stream resolution.
+        if (portraitStream) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            return;
+        }
+
         Display display = getWindowManager().getDefaultDisplay();
 
         // For semi-square displays, we use more complex logic to determine which orientation to use (if any)
@@ -580,6 +843,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         // Set requested orientation for possible new screen size
         setPreferredOrientationForCurrentDisplay();
+
+        if (gameRoot != null) {
+            // Recompute the streaming layout for the new window size
+            gameRoot.post(new Runnable() {
+                @Override
+                public void run() {
+                    updateGameRootLayout();
+                }
+            });
+        }
 
         if (virtualController != null) {
             // Refresh layout of OSC for possible new screen size
@@ -952,11 +1225,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         if (prefConfig.stretchVideo || aspectRatioMatch) {
             // Set the surface to the size of the video
-            streamView.getHolder().setFixedSize(prefConfig.width, prefConfig.height);
+            streamDisplay.setFixedSize(prefConfig.width, prefConfig.height);
         }
         else {
             // Set the surface to scale based on the aspect ratio of the stream
-            streamView.setDesiredAspectRatio((double)prefConfig.width / (double)prefConfig.height);
+            streamDisplay.setDesiredAspectRatio((double)prefConfig.width / (double)prefConfig.height);
         }
 
         // Set the desired refresh rate that will get passed into setFrameRate() later
@@ -1036,6 +1309,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     protected void onDestroy() {
         super.onDestroy();
 
+        if (decoderRenderer != null) {
+            decoderRenderer.setVideoSizeListener(null);
+        }
         if (controllerHandler != null) {
             controllerHandler.destroy();
         }
@@ -1549,21 +1825,20 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         float normalizedX = event.getX(pointerIndex);
         float normalizedY = event.getY(pointerIndex);
 
-        // For the containing background view, we must subtract the origin
-        // of the StreamView to get video-relative coordinates.
         if (view != streamView) {
-            normalizedX -= streamView.getX();
-            normalizedY -= streamView.getY();
+            float[] mapped = mapPointToStreamView(view, normalizedX, normalizedY);
+            normalizedX = mapped[0];
+            normalizedY = mapped[1];
         }
 
-        normalizedX = Math.max(normalizedX, 0.0f);
-        normalizedY = Math.max(normalizedY, 0.0f);
-
-        normalizedX = Math.min(normalizedX, streamView.getWidth());
-        normalizedY = Math.min(normalizedY, streamView.getHeight());
-
+        // The video view represents the full (possibly oversized) frame. Dividing by
+        // its size maps the screen position directly into frame-normalized coordinates,
+        // including the centered crop offset for portrait streaming.
         normalizedX /= streamView.getWidth();
         normalizedY /= streamView.getHeight();
+
+        normalizedX = Math.max(Math.min(normalizedX, 1.0f), 0.0f);
+        normalizedY = Math.max(Math.min(normalizedY, 1.0f), 0.0f);
 
         return new float[] { normalizedX, normalizedY };
     }
@@ -2000,25 +2275,23 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     return true;
                 }
 
-                // If this is the parent view, we'll offset our coordinates to appear as if they
-                // are relative to the StreamView like our StreamView touch events are.
-                float xOffset, yOffset;
-                if (view != streamView && !prefConfig.touchscreenTrackpad) {
-                    xOffset = -streamView.getX();
-                    yOffset = -streamView.getY();
-                }
-                else {
-                    xOffset = 0.f;
-                    yOffset = 0.f;
-                }
-
                 int actionIndex = event.getActionIndex();
 
-                int eventX = (int)(event.getX(actionIndex) + xOffset);
-                int eventY = (int)(event.getY(actionIndex) + yOffset);
+                float[] streamPoint = getTouchPointForContext(view, event.getX(actionIndex), event.getY(actionIndex));
+                int eventX = (int) streamPoint[0];
+                int eventY = (int) streamPoint[1];
 
-                // Special handling for 3 finger gesture
-                if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN &&
+                // Native multi-touch sends the real touch events to the host if it
+                // supports them. If not, fall back to the mouse emulation contexts below.
+                if (prefConfig.touchMode == PreferenceConfiguration.TouchMode.NATIVE &&
+                        trySendNativeTouchEvent(view, event)) {
+                    return true;
+                }
+
+                // Special handling for 3 finger gesture (not used in native touch mode
+                // because it must pass every pointer through to the host)
+                if (prefConfig.touchMode != PreferenceConfiguration.TouchMode.NATIVE &&
+                        event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN &&
                         event.getPointerCount() == 3) {
                     // Three fingers down
                     threeFingerDownTime = event.getEventTime();
@@ -2031,15 +2304,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                     return true;
                 }
-
-                // TODO: Re-enable native touch when have a better solution for handling
-                // cancelled touches from Android gestures and 3 finger taps to activate
-                // the software keyboard.
-                /*if (!prefConfig.touchscreenTrackpad && trySendTouchEvent(view, event)) {
-                    // If this host supports touch events and absolute touch is enabled,
-                    // send it directly as a touch event.
-                    return true;
-                }*/
 
                 TouchContext context = getTouchContext(actionIndex);
                 if (context == null) {
@@ -2060,7 +2324,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     if (event.getPointerCount() == 1 &&
                             (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || (event.getFlags() & MotionEvent.FLAG_CANCELED) == 0)) {
                         // All fingers up
-                        if (event.getEventTime() - threeFingerDownTime < THREE_FINGER_TAP_THRESHOLD) {
+                        if (prefConfig.touchMode != PreferenceConfiguration.TouchMode.NATIVE &&
+                                event.getEventTime() - threeFingerDownTime < THREE_FINGER_TAP_THRESHOLD) {
                             // This is a 3 finger tap to bring up the keyboard
                             toggleKeyboard();
                             return true;
@@ -2079,9 +2344,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     }
                     if (actionIndex == 0 && event.getPointerCount() > 1 && !context.isCancelled()) {
                         // The original secondary touch now becomes primary
+                        float[] secondaryPoint = getTouchPointForContext(view, event.getX(1), event.getY(1));
                         context.touchDownEvent(
-                                (int)(event.getX(1) + xOffset),
-                                (int)(event.getY(1) + yOffset),
+                                (int) secondaryPoint[0],
+                                (int) secondaryPoint[1],
                                 event.getEventTime(), false);
                     }
                     break;
@@ -2094,9 +2360,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                         for (TouchContext aTouchContextMap : touchContextMap) {
                             if (aTouchContextMap.getActionIndex() < event.getPointerCount())
                             {
+                                float[] historicalPoint = getTouchPointForContext(view,
+                                        event.getHistoricalX(aTouchContextMap.getActionIndex(), i),
+                                        event.getHistoricalY(aTouchContextMap.getActionIndex(), i));
                                 aTouchContextMap.touchMoveEvent(
-                                        (int)(event.getHistoricalX(aTouchContextMap.getActionIndex(), i) + xOffset),
-                                        (int)(event.getHistoricalY(aTouchContextMap.getActionIndex(), i) + yOffset),
+                                        (int) historicalPoint[0],
+                                        (int) historicalPoint[1],
                                         event.getHistoricalEventTime(i));
                             }
                         }
@@ -2106,9 +2375,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     for (TouchContext aTouchContextMap : touchContextMap) {
                         if (aTouchContextMap.getActionIndex() < event.getPointerCount())
                         {
+                            float[] currentPoint = getTouchPointForContext(view,
+                                    event.getX(aTouchContextMap.getActionIndex()),
+                                    event.getY(aTouchContextMap.getActionIndex()));
                             aTouchContextMap.touchMoveEvent(
-                                    (int)(event.getX(aTouchContextMap.getActionIndex()) + xOffset),
-                                    (int)(event.getY(aTouchContextMap.getActionIndex()) + yOffset),
+                                    (int) currentPoint[0],
+                                    (int) currentPoint[1],
                                     event.getEventTime());
                         }
                     }
@@ -2140,19 +2412,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private void updateMousePosition(View touchedView, MotionEvent event) {
         // X and Y are already relative to the provided view object
-        float eventX, eventY;
-
-        // For our StreamView itself, we can use the coordinates unmodified.
-        if (touchedView == streamView) {
-            eventX = event.getX(0);
-            eventY = event.getY(0);
-        }
-        else {
-            // For the containing background view, we must subtract the origin
-            // of the StreamView to get video-relative coordinates.
-            eventX = event.getX(0) - streamView.getX();
-            eventY = event.getY(0) - streamView.getY();
-        }
+        float[] mapped = mapPointToStreamView(touchedView, event.getX(0), event.getY(0));
+        float eventX = mapped[0];
+        float eventY = mapped[1];
 
         if (event.getPointerCount() == 1 && event.getActionIndex() == 0 &&
                 (event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER ||
@@ -2182,12 +2444,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         // We may get values slightly outside our view region on ACTION_HOVER_ENTER and ACTION_HOVER_EXIT.
-        // Normalize these to the view size. We can't just drop them because we won't always get an event
+        // Normalize these to the reference area. We can't just drop them because we won't always get an event
         // right at the boundary of the view, so dropping them would result in our cursor never really
         // reaching the sides of the screen.
         eventX = Math.min(Math.max(eventX, 0), streamView.getWidth());
         eventY = Math.min(Math.max(eventY, 0), streamView.getHeight());
-
         conn.sendMousePosition((short)eventX, (short)eventY, (short)streamView.getWidth(), (short)streamView.getHeight());
     }
 
@@ -2267,7 +2528,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     LimeLog.severe(stage + " failed: " + errorCode);
 
                     // If video initialization failed and the surface is still valid, display extra information for the user
-                    if (stage.contains("video") && streamView.getHolder().getSurface().isValid()) {
+                    if (stage.contains("video") && streamDisplay.isSurfaceValid()) {
                         Toast.makeText(Game.this, getResources().getText(R.string.video_decoder_init_failed), Toast.LENGTH_LONG).show();
                     }
 
@@ -2503,7 +2764,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+    public void onSurfaceChanged(Surface surface, int width, int height) {
         if (!surfaceCreated) {
             throw new IllegalStateException("Surface changed before creation!");
         }
@@ -2514,14 +2775,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // Update GameManager state to indicate we're "loading" while connecting
             UiHelper.notifyStreamConnecting(Game.this);
 
-            decoderRenderer.setRenderTarget(holder);
+            decoderRenderer.setRenderTarget(surface);
             conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
                     decoderRenderer, Game.this);
         }
     }
 
     @Override
-    public void surfaceCreated(SurfaceHolder holder) {
+    public void onSurfaceCreated(Surface surface) {
         float desiredFrameRate;
 
         surfaceCreated = true;
@@ -2541,28 +2802,38 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             desiredFrameRate = desiredRefreshRate;
         }
 
-        // Tell the OS about our frame rate to allow it to adapt the display refresh rate appropriately
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // We want to change frame rate even if it's not seamless, since prepareDisplayForRendering()
-            // will not set the display mode on S+ if it only differs by the refresh rate. It depends
-            // on us to trigger the frame rate switch here.
-            holder.getSurface().setFrameRate(desiredFrameRate,
-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    Surface.CHANGE_FRAME_RATE_ALWAYS);
-        }
-        else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            holder.getSurface().setFrameRate(desiredFrameRate,
-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+        if (surface == null || !surface.isValid()) {
+            return;
         }
 
-        // Disable producer throttling on the underlying surface for reduced latency
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
-            holder.getSurface().setProducerThrottlingEnabled(false);
+        try {
+            // Tell the OS about our frame rate to allow it to adapt the display refresh rate appropriately
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // We want to change frame rate even if it's not seamless, since prepareDisplayForRendering()
+                // will not set the display mode on S+ if it only differs by the refresh rate. It depends
+                // on us to trigger the frame rate switch here.
+                surface.setFrameRate(desiredFrameRate,
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        Surface.CHANGE_FRAME_RATE_ALWAYS);
+            }
+            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                surface.setFrameRate(desiredFrameRate,
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+            }
+
+            // Disable producer throttling on the underlying surface for reduced latency
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+                surface.setProducerThrottlingEnabled(false);
+            }
+        }
+        catch (RuntimeException e) {
+            // Some TextureView-backed surfaces reject these producer hints
+            LimeLog.warning("Unable to set surface frame rate: " + e.getMessage());
         }
     }
 
     @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {
+    public void onSurfaceDestroyed(Surface surface) {
         if (!surfaceCreated) {
             throw new IllegalStateException("Surface destroyed before creation!");
         }

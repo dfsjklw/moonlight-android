@@ -23,6 +23,12 @@ public class PreferenceConfiguration {
         LEFT
     }
 
+    public enum TouchMode {
+        TRACKPAD,
+        DIRECT,
+        NATIVE
+    }
+
     private static final String LEGACY_RES_FPS_PREF_STRING = "list_resolution_fps";
     private static final String LEGACY_ENABLE_51_SURROUND_PREF_STRING = "checkbox_51_surround";
 
@@ -59,6 +65,11 @@ public class PreferenceConfiguration {
     private static final String VIBRATE_FALLBACK_STRENGTH_PREF_STRING = "seekbar_vibrate_fallback_strength";
     private static final String FLIP_FACE_BUTTONS_PREF_STRING = "checkbox_flip_face_buttons";
     private static final String TOUCHSCREEN_TRACKPAD_PREF_STRING = "checkbox_touchscreen_trackpad";
+    private static final String TOUCH_MODE_PREF_STRING = "touch_mode";
+    private static final String PORTRAIT_STREAM_PREF_STRING = "checkbox_portrait_stream";
+    private static final String LEGACY_PORTRAIT_ROTATION_PREF_STRING = "portrait_rotation";
+    private static final String LEGACY_TOUCH_TRANSFORM_PREF_STRING = "touch_transform";
+    private static final String LEGACY_PORTRAIT_MODE_PREF_STRING = "checkbox_portrait_mode";
     private static final String LATENCY_TOAST_PREF_STRING = "checkbox_enable_post_stream_toast";
     private static final String FRAME_PACING_PREF_STRING = "frame_pacing";
     private static final String ABSOLUTE_MOUSE_MODE_PREF_STRING = "checkbox_absolute_mouse_mode";
@@ -145,7 +156,10 @@ public class PreferenceConfiguration {
     public boolean vibrateOsc;
     public boolean vibrateFallbackToDevice;
     public int vibrateFallbackToDeviceStrength;
+    public TouchMode touchMode;
+    // Derived from touchMode for compatibility with existing input handling code
     public boolean touchscreenTrackpad;
+    public boolean portraitStream;
     public MoonBridge.AudioConfiguration audioConfiguration;
     public int framePacing;
     public boolean absoluteMouseMode;
@@ -592,7 +606,43 @@ public class PreferenceConfiguration {
         config.vibrateFallbackToDevice = prefs.getBoolean(VIBRATE_FALLBACK_PREF_STRING, DEFAULT_VIBRATE_FALLBACK);
         config.vibrateFallbackToDeviceStrength = prefs.getInt(VIBRATE_FALLBACK_STRENGTH_PREF_STRING, DEFAULT_VIBRATE_FALLBACK_STRENGTH);
         config.flipFaceButtons = prefs.getBoolean(FLIP_FACE_BUTTONS_PREF_STRING, DEFAULT_FLIP_FACE_BUTTONS);
-        config.touchscreenTrackpad = prefs.getBoolean(TOUCHSCREEN_TRACKPAD_PREF_STRING, DEFAULT_TOUCHSCREEN_TRACKPAD);
+        // Migrate the legacy "use touchscreen as trackpad" checkbox to the new
+        // three-mode touchscreen setting the first time we run after upgrading.
+        String touchModeString = prefs.getString(TOUCH_MODE_PREF_STRING, null);
+        if (touchModeString == null) {
+            boolean legacyTrackpad = prefs.getBoolean(TOUCHSCREEN_TRACKPAD_PREF_STRING, DEFAULT_TOUCHSCREEN_TRACKPAD);
+            touchModeString = legacyTrackpad ? "trackpad" : "direct";
+            prefs.edit()
+                    .putString(TOUCH_MODE_PREF_STRING, touchModeString)
+                    .remove(TOUCHSCREEN_TRACKPAD_PREF_STRING)
+                    .apply();
+        }
+
+        if (touchModeString.equals("direct")) {
+            config.touchMode = TouchMode.DIRECT;
+        }
+        else if (touchModeString.equals("native")) {
+            config.touchMode = TouchMode.NATIVE;
+        }
+        else {
+            config.touchMode = TouchMode.TRACKPAD;
+        }
+        config.touchscreenTrackpad = config.touchMode == TouchMode.TRACKPAD;
+
+        // Portrait streaming replaces the old portrait rotation list. Any direction
+        // that was selected previously now means "portrait streaming enabled".
+        boolean portraitStream = prefs.getBoolean(PORTRAIT_STREAM_PREF_STRING, false);
+        if (!prefs.contains(PORTRAIT_STREAM_PREF_STRING)) {
+            String legacyRotation = prefs.getString(LEGACY_PORTRAIT_ROTATION_PREF_STRING, "off");
+            portraitStream = "ccw".equals(legacyRotation) || "cw".equals(legacyRotation);
+            prefs.edit()
+                    .putBoolean(PORTRAIT_STREAM_PREF_STRING, portraitStream)
+                    .remove(LEGACY_PORTRAIT_ROTATION_PREF_STRING)
+                    .remove(LEGACY_TOUCH_TRANSFORM_PREF_STRING)
+                    .remove(LEGACY_PORTRAIT_MODE_PREF_STRING)
+                    .apply();
+        }
+        config.portraitStream = portraitStream;
         config.enableLatencyToast = prefs.getBoolean(LATENCY_TOAST_PREF_STRING, DEFAULT_LATENCY_TOAST);
         config.absoluteMouseMode = prefs.getBoolean(ABSOLUTE_MOUSE_MODE_PREF_STRING, DEFAULT_ABSOLUTE_MOUSE_MODE);
         config.enableAudioFx = prefs.getBoolean(ENABLE_AUDIO_FX_PREF_STRING, DEFAULT_ENABLE_AUDIO_FX);
