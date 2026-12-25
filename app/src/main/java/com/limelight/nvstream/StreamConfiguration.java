@@ -28,6 +28,9 @@ public class StreamConfiguration {
     private int colorRange;
     private int colorSpace;
     private boolean persistGamepadsAfterDisconnect;
+    private boolean rotationAdapt;
+    private boolean orientationPortrait;
+    private int fallbackWidth, fallbackHeight;
 
     public static class Builder {
         private StreamConfiguration config = new StreamConfiguration();
@@ -128,6 +131,22 @@ public class StreamConfiguration {
             return this;
         }
 
+        public StreamConfiguration.Builder setRotationAdapt(boolean rotationAdapt) {
+            config.rotationAdapt = rotationAdapt;
+            return this;
+        }
+
+        public StreamConfiguration.Builder setOrientationPortrait(boolean orientationPortrait) {
+            config.orientationPortrait = orientationPortrait;
+            return this;
+        }
+
+        public StreamConfiguration.Builder setFallbackResolution(int width, int height) {
+            config.fallbackWidth = width;
+            config.fallbackHeight = height;
+            return this;
+        }
+
         public StreamConfiguration build() {
             return config;
         }
@@ -220,5 +239,21 @@ public class StreamConfiguration {
 
     public int getColorSpace() {
         return colorSpace;
+    }
+
+    public boolean getRotationAdapt() {
+        return rotationAdapt;
+    }
+
+    public boolean isOrientationPortrait() {
+        return orientationPortrait;
+    }
+
+    public int getFallbackWidth() {
+        return fallbackWidth;
+    }
+
+    public int getFallbackHeight() {
+        return fallbackHeight;
     }
 }

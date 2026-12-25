@@ -210,9 +210,9 @@
     <PreferenceCategory android:title="@string/category_ui_settings"
         android:key="category_ui_settings">
         <CheckBoxPreference
-            android:key="checkbox_portrait_stream"
-            android:title="@string/title_portrait_stream"
-            android:summary="@string/summary_portrait_stream"
+            android:key="checkbox_rotation_adapt"
+            android:title="@string/title_rotation_adapt"
+            android:summary="@string/summary_rotation_adapt"
             android:defaultValue="false" />
         <CheckBoxPreference
             android:key="checkbox_enable_pip"

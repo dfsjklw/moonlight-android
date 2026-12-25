@@ -116,8 +116,8 @@
     <string name="title_checkbox_stretch_video"> 将画面拉伸至全屏 </string>
     <string name="title_checkbox_disable_warnings"> 禁用错误提示 </string>
     <string name="summary_checkbox_disable_warnings"> 串流中禁用连接错误提示 </string>
-    <string name="title_portrait_stream">竖屏串流</string>
-    <string name="summary_portrait_stream">锁定竖屏，按主机帧比例居中裁剪出竖屏区域后等比缩放显示（可能保留黑边）。该模式下会关闭 HDR 与虚拟手柄。</string>
+    <string name="title_rotation_adapt">旋转适配</string>
+    <string name="summary_rotation_adapt">跟随平板横竖屏方向，自动同步旋转兼容的 Windows Sunshine 主机屏幕并以原生竖屏/横屏分辨率串流；串流中旋转将自动热重连。连接不支持的主机时回退为居中裁剪。开启期间会关闭 HDR 与虚拟手柄。</string>
     <string name="title_checkbox_enable_pip">启用画中画观察模式</string>
     <string name="summary_checkbox_enable_pip">允许多任务时观看串流画面（但不操作）</string>
     <string name="category_audio_settings"> 音频设置 </string>
@@ -131,8 +131,9 @@
     <string name="touch_mode_trackpad">触控板</string>
     <string name="touch_mode_direct">直接触控</string>
     <string name="touch_mode_native">原生多点触控</string>
-    <string name="portrait_mode_osc_disabled">竖屏串流：已自动关闭虚拟手柄</string>
-    <string name="portrait_mode_hdr_disabled">竖屏串流：已自动关闭 HDR</string>
+    <string name="portrait_mode_osc_disabled">旋转适配：已自动关闭虚拟手柄</string>
+    <string name="portrait_mode_hdr_disabled">旋转适配：已自动关闭 HDR</string>
+    <string name="rotation_adapt_reconnecting">正在适配屏幕方向…</string>
     <string name="title_checkbox_multi_controller"> 自动检测手柄 </string>
     <string name="summary_checkbox_multi_controller"> 禁用此项所有手柄将视为一个手柄 </string>
     <string name="title_checkbox_vibrate_fallback"> 用设备震动模拟游戏震动效果 </string>

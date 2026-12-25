@@ -549,6 +549,15 @@ public class NvHTTP {
         return true;
     }
 
+    public boolean supportsRotationAdapt(String serverInfo) {
+        try {
+            String str = getXmlString(serverInfo, "RotationAdaptSupported", false);
+            return "1".equals(str);
+        } catch (XmlPullParserException | IOException e) {
+            return false;
+        }
+    }
+
     public int getCurrentGame(String serverInfo) throws IOException, XmlPullParserException {
         // GFE 2.8 started keeping currentgame set to the last game played. As a result, it no longer
         // has the semantics that its name would indicate. To contain the effects of this change as much
@@ -789,6 +798,8 @@ public class NvHTTP {
             "&remoteControllersBitmap=" + context.streamConfig.getAttachedGamepadMask() +
             "&gcmap=" + context.streamConfig.getAttachedGamepadMask() +
             "&gcpersist="+(context.streamConfig.getPersistGamepadsAfterDisconnect() ? 1 : 0) +
+            ((context.streamConfig.getRotationAdapt() && context.hostSupportsRotationAdapt) ?
+                    "&rotationAdapt=1&orientation=" + (context.streamConfig.isOrientationPortrait() ? "portrait" : "landscape") : "") +
             MoonBridge.getLaunchUrlQueryParameters());
         if ((verb.equals("launch") && !getXmlString(xmlStr, "gamesession", true).equals("0") ||
                 (verb.equals("resume") && !getXmlString(xmlStr, "resume", true).equals("0")))) {

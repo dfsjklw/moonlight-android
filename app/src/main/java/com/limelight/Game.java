@@ -63,6 +63,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.util.Rational;
 import android.view.Display;
@@ -145,7 +146,31 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
     private StreamDisplay streamDisplay;
     private FrameLayout gameRoot;
     private FrameLayout streamContainer;
-    private boolean portraitStream;
+    private boolean rotationAdapt;
+    private boolean targetOrientationPortrait;
+    private boolean hostSupportsRotationAdapt;
+    private int baseLandscapeWidth;
+    private int baseLandscapeHeight;
+    private int effectiveStreamWidth;
+    private int effectiveStreamHeight;
+    private int sessionGeneration = 0;
+    private boolean reconnectingForRotation = false;
+    private Surface activeSurface;
+    private boolean pendingReconnectStart = false;
+    private final Handler rotationHandler = new Handler(Looper.getMainLooper());
+    private Runnable pendingRotationReconnect;
+
+    // Cached session parameters so rotation hot-reconnect can rebuild the connection.
+    private String streamHost;
+    private int streamPort;
+    private int streamHttpsPort;
+    private String streamUniqueId;
+    private X509Certificate streamServerCert;
+    private boolean streamWillHdr;
+    private GlPreferences streamGlPrefs;
+    private ConnectivityManager streamConnMgr;
+    private int streamChosenFrameRate;
+    private int streamGamepadMask;
     private int videoFrameWidth;
     private int videoFrameHeight;
     private Boolean hostSupportsTouch;
@@ -226,14 +251,18 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
         prefConfig = PreferenceConfiguration.readPreferences(this);
         tombstonePrefs = Game.this.getSharedPreferences("DecoderTombstone", 0);
 
-        // Portrait streaming locks the activity to portrait and crops the video to the
-        // host frame's portrait area. It needs the TextureView render path because the
-        // oversized video view must be clipped by its container. HDR and the on-screen
-        // controls cannot be used in this mode, so they are disabled.
-        portraitStream = prefConfig.portraitStream;
-        videoFrameWidth = prefConfig.width;
-        videoFrameHeight = prefConfig.height;
-        if (portraitStream) {
+        // Rotation adaptation follows the tablet orientation and negotiates native
+        // portrait/landscape streaming with compatible Windows Sunshine hosts, falling
+        // back to centered portrait cropping on legacy hosts. It uses TextureView so
+        // the view can be clipped when falling back; HDR and OSC are disabled while active.
+        rotationAdapt = prefConfig.rotationAdapt;
+        baseLandscapeWidth = Math.max(prefConfig.width, prefConfig.height);
+        baseLandscapeHeight = Math.min(prefConfig.width, prefConfig.height);
+        targetOrientationPortrait = rotationAdapt && isCurrentDisplayPortrait(getResources().getConfiguration());
+        computeEffectiveStreamSize(targetOrientationPortrait);
+        videoFrameWidth = effectiveStreamWidth;
+        videoFrameHeight = effectiveStreamHeight;
+        if (rotationAdapt) {
             if (prefConfig.enableHdr) {
                 prefConfig.enableHdr = false;
                 Toast.makeText(this, R.string.portrait_mode_hdr_disabled, Toast.LENGTH_LONG).show();
@@ -267,11 +296,11 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
             }
         }
 
-        // Create the view that will receive decoded video frames. Portrait streaming uses
-        // a TextureView because the video view is oversized and clipped by its container.
+        // Create the view that will receive decoded video frames. Rotation adaptation uses
+        // a TextureView so legacy-host fallback can clip an oversized view inside its container.
         gameRoot = findViewById(R.id.gameRoot);
         streamContainer = findViewById(R.id.streamContainer);
-        streamDisplay = portraitStream ? new StreamTextureView(this) : new StreamView(this);
+        streamDisplay = rotationAdapt ? new StreamTextureView(this) : new StreamView(this);
         streamView = streamDisplay.getView();
         streamView.setFocusable(true);
         streamView.setFocusableInTouchMode(true);
@@ -423,40 +452,262 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
             }
         }
 
+        streamHost = host;
+        streamPort = port;
+        streamHttpsPort = httpsPort;
+        streamUniqueId = uniqueId;
+        streamServerCert = serverCert;
+        streamGlPrefs = glPrefs;
+        streamConnMgr = connMgr;
+        streamWillHdr = willStreamHdr;
+
         // Check if the user has enabled performance stats overlay
         if (prefConfig.enablePerfOverlay) {
             performanceOverlayView.setVisibility(View.VISIBLE);
         }
 
+        streamGamepadMask = ControllerHandler.getAttachedControllerMask(this);
+        if (!prefConfig.multiController) {
+            streamGamepadMask = 1;
+        }
+        if (prefConfig.onscreenController) {
+            streamGamepadMask |= 1;
+        }
+
+        // Set to the optimal mode for streaming
+        float displayRefreshRate = prepareDisplayForRendering();
+        LimeLog.info("Display refresh rate: "+displayRefreshRate);
+
+        int roundedRefreshRate = Math.round(displayRefreshRate);
+        int chosenFrameRate = prefConfig.fps;
+        if (prefConfig.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
+            if (prefConfig.fps >= roundedRefreshRate) {
+                if (prefConfig.fps > roundedRefreshRate + 3) {
+                    prefConfig.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+                    LimeLog.info("Using drop mode for FPS > Hz");
+                } else if (roundedRefreshRate <= 49) {
+                    prefConfig.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+                    LimeLog.info("Bogus refresh rate: " + roundedRefreshRate);
+                }
+                else {
+                    chosenFrameRate = roundedRefreshRate - 1;
+                    LimeLog.info("Adjusting FPS target for screen to " + chosenFrameRate);
+                }
+            }
+        }
+        streamChosenFrameRate = chosenFrameRate;
+        desiredRefreshRate = displayRefreshRate;
+
+        // Build the decoder renderer and connection for the initial orientation
+        buildDecoderAndConnectionForSession(++sessionGeneration, targetOrientationPortrait);
+
+        controllerHandler = new ControllerHandler(this, conn, this, prefConfig);
+        keyboardTranslator = new KeyboardTranslator();
+
+        InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+        inputManager.registerInputDeviceListener(keyboardTranslator, null);
+
+        // Initialize touch contexts
+        initTouchContexts(conn);
+
+        if (prefConfig.onscreenController) {
+            virtualController = new VirtualController(controllerHandler,
+                    gameRoot,
+                    this);
+            virtualController.refreshLayout();
+            virtualController.show();
+        }
+
+        if (prefConfig.usbDriver) {
+            bindService(new Intent(this, UsbDriverService.class),
+                    usbDriverServiceConnection, Service.BIND_AUTO_CREATE);
+        }
+
+        if (!decoderRenderer.isAvcSupported()) {
+            if (spinner != null) {
+                spinner.dismiss();
+                spinner = null;
+            }
+
+            Dialog.displayDialog(this, getResources().getString(R.string.conn_error_title),
+                    "This device or ROM doesn't support hardware accelerated H.264 playback.", true);
+            return;
+        }
+
+        // The connection will be started when the surface gets created
+        streamDisplay.setSurfaceCallback(this);
+    }
+
+    private boolean isCurrentDisplayPortrait(Configuration config) {
+        if (config != null) {
+            if (config.orientation == Configuration.ORIENTATION_PORTRAIT) {
+                return true;
+            }
+            if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                return false;
+            }
+        }
+        DisplayMetrics metrics = new DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
+        return metrics.heightPixels > metrics.widthPixels;
+    }
+
+    private void computeEffectiveStreamSize(boolean portrait) {
+        if (rotationAdapt && portrait) {
+            effectiveStreamWidth = baseLandscapeHeight;
+            effectiveStreamHeight = baseLandscapeWidth;
+        }
+        else {
+            effectiveStreamWidth = baseLandscapeWidth;
+            effectiveStreamHeight = baseLandscapeHeight;
+        }
+    }
+
+    private void initTouchContexts(NvConnection targetConn) {
+        for (int i = 0; i < touchContextMap.length; i++) {
+            if (touchContextMap[i] != null) {
+                touchContextMap[i].cancelTouch();
+            }
+            if (prefConfig.touchMode == PreferenceConfiguration.TouchMode.TRACKPAD) {
+                touchContextMap[i] = new RelativeTouchContext(targetConn, i,
+                        REFERENCE_HORIZ_RES, REFERENCE_VERT_RES,
+                        streamView, prefConfig);
+            }
+            else {
+                touchContextMap[i] = new AbsoluteTouchContext(targetConn, i, streamView);
+            }
+        }
+    }
+
+    private NvConnectionListener createSessionConnectionListener(final int generation) {
+        return new NvConnectionListener() {
+            @Override
+            public void stageStarting(String stage) {
+                if (generation != sessionGeneration) return;
+                Game.this.stageStarting(stage);
+            }
+
+            @Override
+            public void stageComplete(String stage) {
+                if (generation != sessionGeneration) return;
+                Game.this.stageComplete(stage);
+            }
+
+            @Override
+            public void stageFailed(String stage, int portFlags, int errorCode) {
+                if (generation != sessionGeneration) return;
+                Game.this.stageFailed(stage, portFlags, errorCode);
+            }
+
+            @Override
+            public void connectionStarted() {
+                if (generation != sessionGeneration) return;
+                Game.this.connectionStarted();
+            }
+
+            @Override
+            public void connectionTerminated(int errorCode) {
+                if (generation != sessionGeneration) return;
+                Game.this.connectionTerminated(errorCode);
+            }
+
+            @Override
+            public void connectionStatusUpdate(int connectionStatus) {
+                if (generation != sessionGeneration) return;
+                Game.this.connectionStatusUpdate(connectionStatus);
+            }
+
+            @Override
+            public void displayMessage(String message) {
+                if (generation != sessionGeneration) return;
+                Game.this.displayMessage(message);
+            }
+
+            @Override
+            public void displayTransientMessage(String message) {
+                if (generation != sessionGeneration) return;
+                Game.this.displayTransientMessage(message);
+            }
+
+            @Override
+            public void rumble(short controllerNumber, short lowFreqMotor, short highFreqMotor) {
+                if (generation != sessionGeneration) return;
+                Game.this.rumble(controllerNumber, lowFreqMotor, highFreqMotor);
+            }
+
+            @Override
+            public void rumbleTriggers(short controllerNumber, short leftTrigger, short rightTrigger) {
+                if (generation != sessionGeneration) return;
+                Game.this.rumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
+            }
+
+            @Override
+            public void setHdrMode(boolean enabled, byte[] hdrMetadata) {
+                if (generation != sessionGeneration) return;
+                Game.this.setHdrMode(enabled, hdrMetadata);
+            }
+
+            @Override
+            public void setMotionEventState(short controllerNumber, byte motionType, short reportRateHz) {
+                if (generation != sessionGeneration) return;
+                Game.this.setMotionEventState(controllerNumber, motionType, reportRateHz);
+            }
+
+            @Override
+            public void setControllerLED(short controllerNumber, byte r, byte g, byte b) {
+                if (generation != sessionGeneration) return;
+                Game.this.setControllerLED(controllerNumber, r, g, b);
+            }
+
+            @Override
+            public void onRotationAdaptNegotiated(final boolean hostSupported, final int negotiatedWidth, final int negotiatedHeight) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (generation != sessionGeneration) return;
+                        hostSupportsRotationAdapt = hostSupported;
+                        if (negotiatedWidth > 0 && negotiatedHeight > 0) {
+                            videoFrameWidth = negotiatedWidth;
+                            videoFrameHeight = negotiatedHeight;
+                            updateGameRootLayout();
+                        }
+                    }
+                });
+            }
+        };
+    }
+
+    private void buildDecoderAndConnectionForSession(final int generation, boolean portrait) {
+        computeEffectiveStreamSize(portrait);
+        boolean willStreamHdr = streamWillHdr;
+
         decoderRenderer = new MediaCodecDecoderRenderer(
                 this,
                 prefConfig,
+                effectiveStreamWidth,
+                effectiveStreamHeight,
                 new CrashListener() {
                     @Override
                     public void notifyCrash(Exception e) {
-                        // The MediaCodec instance is going down due to a crash
-                        // let's tell the user something when they open the app again
-
-                        // We must use commit because the app will crash when we return from this function
                         tombstonePrefs.edit().putInt("CrashCount", tombstonePrefs.getInt("CrashCount", 0) + 1).commit();
                         reportedCrash = true;
                     }
                 },
                 tombstonePrefs.getInt("CrashCount", 0),
-                connMgr.isActiveNetworkMetered(),
+                streamConnMgr.isActiveNetworkMetered(),
                 willStreamHdr,
-                glPrefs.glRenderer,
+                streamGlPrefs.glRenderer,
                 this);
 
-        // The host may encode at a different resolution than the one we requested.
-        // Portrait cropping is derived from the real frame size, so update the layout
-        // when the decoder reports it.
         decoderRenderer.setVideoSizeListener(new MediaCodecDecoderRenderer.VideoSizeListener() {
             @Override
             public void onVideoSizeChanged(final int width, final int height) {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        if (generation != sessionGeneration) {
+                            return;
+                        }
                         if (width <= 0 || height <= 0) {
                             return;
                         }
@@ -465,7 +716,7 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
                         }
                         videoFrameWidth = width;
                         videoFrameHeight = height;
-                        if (portraitStream) {
+                        if (rotationAdapt) {
                             updateGameRootLayout();
                         }
                     }
@@ -473,23 +724,19 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
             }
         });
 
-        // Don't stream HDR if the decoder can't support it
         if (willStreamHdr && !decoderRenderer.isHevcMain10Hdr10Supported() && !decoderRenderer.isAv1Main10Supported()) {
             willStreamHdr = false;
             Toast.makeText(this, "Decoder does not support HDR10 profile", Toast.LENGTH_LONG).show();
         }
 
-        // Display a message to the user if HEVC was forced on but we still didn't find a decoder
         if (prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_HEVC && !decoderRenderer.isHevcSupported()) {
             Toast.makeText(this, "No HEVC decoder found", Toast.LENGTH_LONG).show();
         }
 
-        // Display a message to the user if AV1 was forced on but we still didn't find a decoder
         if (prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_AV1 && !decoderRenderer.isAv1Supported()) {
             Toast.makeText(this, "No AV1 decoder found", Toast.LENGTH_LONG).show();
         }
 
-        // H.264 is always supported
         int supportedVideoFormats = MoonBridge.VIDEO_FORMAT_H264;
         if (decoderRenderer.isHevcSupported()) {
             supportedVideoFormats |= MoonBridge.VIDEO_FORMAT_H265;
@@ -504,115 +751,102 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
             }
         }
 
-        int gamepadMask = ControllerHandler.getAttachedControllerMask(this);
-        if (!prefConfig.multiController) {
-            // Always set gamepad 1 present for when multi-controller is
-            // disabled for games that don't properly support detection
-            // of gamepads removed and replugged at runtime.
-            gamepadMask = 1;
-        }
-        if (prefConfig.onscreenController) {
-            // If we're using OSC, always set at least gamepad 1.
-            gamepadMask |= 1;
-        }
-
-        // Set to the optimal mode for streaming
-        float displayRefreshRate = prepareDisplayForRendering();
-        LimeLog.info("Display refresh rate: "+displayRefreshRate);
-
-        // If the user requested frame pacing using a capped FPS, we will need to change our
-        // desired FPS setting here in accordance with the active display refresh rate.
-        int roundedRefreshRate = Math.round(displayRefreshRate);
-        int chosenFrameRate = prefConfig.fps;
-        if (prefConfig.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
-            if (prefConfig.fps >= roundedRefreshRate) {
-                if (prefConfig.fps > roundedRefreshRate + 3) {
-                    // Use frame drops when rendering above the screen frame rate
-                    prefConfig.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
-                    LimeLog.info("Using drop mode for FPS > Hz");
-                } else if (roundedRefreshRate <= 49) {
-                    // Let's avoid clearly bogus refresh rates and fall back to legacy rendering
-                    prefConfig.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
-                    LimeLog.info("Bogus refresh rate: " + roundedRefreshRate);
-                }
-                else {
-                    chosenFrameRate = roundedRefreshRate - 1;
-                    LimeLog.info("Adjusting FPS target for screen to " + chosenFrameRate);
-                }
-            }
-        }
-
         StreamConfiguration config = new StreamConfiguration.Builder()
-                .setResolution(prefConfig.width, prefConfig.height)
+                .setResolution(effectiveStreamWidth, effectiveStreamHeight)
                 .setLaunchRefreshRate(prefConfig.fps)
-                .setRefreshRate(chosenFrameRate)
+                .setRefreshRate(streamChosenFrameRate)
                 .setApp(app)
                 .setBitrate(prefConfig.bitrate)
                 .setEnableSops(prefConfig.enableSops)
                 .enableLocalAudioPlayback(prefConfig.playHostAudio)
                 .setMaxPacketSize(1392)
-                .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO) // NvConnection will perform LAN and VPN detection
+                .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO)
                 .setSupportedVideoFormats(supportedVideoFormats)
-                .setAttachedGamepadMask(gamepadMask)
-                .setClientRefreshRateX100((int)(displayRefreshRate * 100))
+                .setAttachedGamepadMask(streamGamepadMask)
+                .setClientRefreshRateX100((int)(desiredRefreshRate * 100))
                 .setAudioConfiguration(prefConfig.audioConfiguration)
                 .setColorSpace(decoderRenderer.getPreferredColorSpace())
                 .setColorRange(decoderRenderer.getPreferredColorRange())
                 .setPersistGamepadsAfterDisconnect(!prefConfig.multiController)
+                .setRotationAdapt(rotationAdapt)
+                .setOrientationPortrait(portrait)
+                .setFallbackResolution(baseLandscapeWidth, baseLandscapeHeight)
                 .build();
 
-        // Initialize the connection
         conn = new NvConnection(getApplicationContext(),
-                new ComputerDetails.AddressTuple(host, port),
-                httpsPort, uniqueId, config,
-                PlatformBinding.getCryptoProvider(this), serverCert);
-        controllerHandler = new ControllerHandler(this, conn, this, prefConfig);
-        keyboardTranslator = new KeyboardTranslator();
+                new ComputerDetails.AddressTuple(streamHost, streamPort),
+                streamHttpsPort, streamUniqueId, config,
+                PlatformBinding.getCryptoProvider(this), streamServerCert);
+    }
 
-        InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
-        inputManager.registerInputDeviceListener(keyboardTranslator, null);
-
-        // Initialize touch contexts
-        for (int i = 0; i < touchContextMap.length; i++) {
-            if (prefConfig.touchMode == PreferenceConfiguration.TouchMode.TRACKPAD) {
-                touchContextMap[i] = new RelativeTouchContext(conn, i,
-                        REFERENCE_HORIZ_RES, REFERENCE_VERT_RES,
-                        streamView, prefConfig);
-            }
-            else {
-                touchContextMap[i] = new AbsoluteTouchContext(conn, i, streamView);
-            }
+    private void triggerRotationHotReconnect(final boolean newPortrait) {
+        if (!rotationAdapt || isFinishing() || displayedFailureDialog) {
+            return;
         }
-
-        if (prefConfig.onscreenController) {
-            // create virtual onscreen controller
-            virtualController = new VirtualController(controllerHandler,
-                    gameRoot,
-                    this);
-            virtualController.refreshLayout();
-            virtualController.show();
-        }
-
-        if (prefConfig.usbDriver) {
-            // Start the USB driver
-            bindService(new Intent(this, UsbDriverService.class),
-                    usbDriverServiceConnection, Service.BIND_AUTO_CREATE);
-        }
-
-        if (!decoderRenderer.isAvcSupported()) {
-            if (spinner != null) {
-                spinner.dismiss();
-                spinner = null;
-            }
-
-            // If we can't find an AVC decoder, we can't proceed
-            Dialog.displayDialog(this, getResources().getString(R.string.conn_error_title),
-                    "This device or ROM doesn't support hardware accelerated H.264 playback.", true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed()) {
             return;
         }
 
-        // The connection will be started when the surface gets created
-        streamDisplay.setSurfaceCallback(this);
+        final int newGeneration = ++sessionGeneration;
+        reconnectingForRotation = true;
+        pendingReconnectStart = false;
+        targetOrientationPortrait = newPortrait;
+        computeEffectiveStreamSize(newPortrait);
+        videoFrameWidth = effectiveStreamWidth;
+        videoFrameHeight = effectiveStreamHeight;
+
+        final NvConnection oldConn = conn;
+        final MediaCodecDecoderRenderer oldDecoder = decoderRenderer;
+        connecting = true;
+        connected = false;
+        updatePipAutoEnter();
+
+        if (spinner == null) {
+            spinner = SpinnerDialog.displayDialog(this,
+                    getResources().getString(R.string.title_rotation_adapt),
+                    getResources().getString(R.string.rotation_adapt_reconnecting),
+                    true);
+        }
+
+        updateGameRootLayout();
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                if (oldDecoder != null) {
+                    oldDecoder.prepareForStop();
+                }
+                if (oldConn != null) {
+                    oldConn.stop();
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (newGeneration != sessionGeneration || isFinishing()) {
+                            return;
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed()) {
+                            return;
+                        }
+                        buildDecoderAndConnectionForSession(newGeneration, newPortrait);
+                        if (controllerHandler != null) {
+                            controllerHandler.setConnection(conn);
+                        }
+                        initTouchContexts(conn);
+                        if (activeSurface != null && activeSurface.isValid()) {
+                            decoderRenderer.setRenderTarget(activeSurface);
+                            reconnectingForRotation = false;
+                            attemptedConnection = true;
+                            conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
+                                    decoderRenderer, createSessionConnectionListener(newGeneration));
+                        }
+                        else {
+                            pendingReconnectStart = true;
+                        }
+                    }
+                });
+            }
+        }).start();
     }
 
     /**
@@ -648,7 +882,7 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
         FrameLayout.LayoutParams containerParams = (FrameLayout.LayoutParams) streamContainer.getLayoutParams();
         FrameLayout.LayoutParams videoParams = (FrameLayout.LayoutParams) streamView.getLayoutParams();
 
-        if (portraitStream) {
+        if (rotationAdapt && targetOrientationPortrait) {
             double frameAspect = (double) videoFrameWidth / (double) videoFrameHeight;
             if (!(frameAspect > 0)) {
                 frameAspect = 16.0 / 9.0;
@@ -792,10 +1026,10 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
     }
 
     private void setPreferredOrientationForCurrentDisplay() {
-        // Portrait streaming always locks the activity to portrait, regardless of the
-        // physical panel orientation or the stream resolution.
-        if (portraitStream) {
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        // Rotation adaptation follows the tablet's natural orientation (respecting user
+        // rotation lock), avoiding ZUI magic window creation on landscape-to-portrait entry.
+        if (rotationAdapt) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
             return;
         }
 
@@ -852,6 +1086,30 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
                     updateGameRootLayout();
                 }
             });
+        }
+
+        if (rotationAdapt && !isFinishing() && !displayedFailureDialog) {
+            boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode();
+            if (!inPip) {
+                final boolean newPortrait = isCurrentDisplayPortrait(newConfig);
+                if (pendingRotationReconnect != null) {
+                    rotationHandler.removeCallbacks(pendingRotationReconnect);
+                    pendingRotationReconnect = null;
+                }
+                if (newPortrait != targetOrientationPortrait && (attemptedConnection || connected || connecting)) {
+                    pendingRotationReconnect = new Runnable() {
+                        @Override
+                        public void run() {
+                            pendingRotationReconnect = null;
+                            boolean stillSame = isCurrentDisplayPortrait(getResources().getConfiguration()) == newPortrait;
+                            if (stillSame && newPortrait != targetOrientationPortrait) {
+                                triggerRotationHotReconnect(newPortrait);
+                            }
+                        }
+                    };
+                    rotationHandler.postDelayed(pendingRotationReconnect, 350);
+                }
+            }
         }
 
         if (virtualController != null) {
@@ -1309,6 +1567,10 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
     protected void onDestroy() {
         super.onDestroy();
 
+        if (pendingRotationReconnect != null) {
+            rotationHandler.removeCallbacks(pendingRotationReconnect);
+            pendingRotationReconnect = null;
+        }
         if (decoderRenderer != null) {
             decoderRenderer.setVideoSizeListener(null);
         }
@@ -1355,6 +1617,10 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
     protected void onStop() {
         super.onStop();
 
+        if (pendingRotationReconnect != null) {
+            rotationHandler.removeCallbacks(pendingRotationReconnect);
+            pendingRotationReconnect = null;
+        }
         SpinnerDialog.closeDialogs(this);
         Dialog.closeDialogs();
 
@@ -2768,6 +3034,17 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
         if (!surfaceCreated) {
             throw new IllegalStateException("Surface changed before creation!");
         }
+        activeSurface = surface;
+
+        if (pendingReconnectStart) {
+            pendingReconnectStart = false;
+            reconnectingForRotation = false;
+            attemptedConnection = true;
+            decoderRenderer.setRenderTarget(surface);
+            conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
+                    decoderRenderer, createSessionConnectionListener(sessionGeneration));
+            return;
+        }
 
         if (!attemptedConnection) {
             attemptedConnection = true;
@@ -2777,7 +3054,7 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
 
             decoderRenderer.setRenderTarget(surface);
             conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
-                    decoderRenderer, Game.this);
+                    decoderRenderer, createSessionConnectionListener(sessionGeneration));
         }
     }
 
@@ -2786,6 +3063,7 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
         float desiredFrameRate;
 
         surfaceCreated = true;
+        activeSurface = surface;
 
         // Android will pick the lowest matching refresh rate for a given frame rate value, so we want
         // to report the true FPS value if refresh rate reduction is enabled. We also report the true
@@ -2837,8 +3115,11 @@ public class Game extends Activity implements StreamDisplay.SurfaceCallback,
         if (!surfaceCreated) {
             throw new IllegalStateException("Surface destroyed before creation!");
         }
+        if (activeSurface == surface) {
+            activeSurface = null;
+        }
 
-        if (attemptedConnection) {
+        if (attemptedConnection && !reconnectingForRotation) {
             // Let the decoder know immediately that the surface is gone
             decoderRenderer.prepareForStop();
 

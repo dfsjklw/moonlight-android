@@ -202,8 +202,9 @@
     <string name="touch_mode_trackpad">Trackpad</string>
     <string name="touch_mode_direct">Direct touch</string>
     <string name="touch_mode_native">Native multi-touch</string>
-    <string name="portrait_mode_osc_disabled">Portrait streaming: on-screen controls have been disabled</string>
-    <string name="portrait_mode_hdr_disabled">Portrait streaming: HDR has been disabled</string>
+    <string name="portrait_mode_osc_disabled">Rotation adaptation: on-screen controls have been disabled</string>
+    <string name="portrait_mode_hdr_disabled">Rotation adaptation: HDR has been disabled</string>
+    <string name="rotation_adapt_reconnecting">Adapting screen orientation…</string>
     <string name="title_checkbox_absolute_mouse_mode">Remote desktop mouse mode</string>
     <string name="summary_checkbox_absolute_mouse_mode">This can make mouse acceleration behave more naturally for remote desktop usage, but it is incompatible with many games.</string>
     <string name="title_checkbox_mouse_nav_buttons">Enable back and forward mouse buttons</string>
@@ -229,8 +230,8 @@
     <string name="suffix_osc_opacity">%</string>
 
     <string name="category_ui_settings">UI Settings</string>
-    <string name="title_portrait_stream">Portrait streaming</string>
-    <string name="summary_portrait_stream">Locks the stream to portrait, center-crops the video to the host frame\'s portrait area, and scales it to fit the screen. Letterboxing may remain. On-screen controls are disabled and HDR is unavailable while this mode is active.</string>
+    <string name="title_rotation_adapt">Rotation adaptation</string>
+    <string name="summary_rotation_adapt">Follows the tablet orientation and automatically rotates a compatible Windows Sunshine host display to match portrait or landscape mode with native resolution streaming. Automatically reconnects on rotation. Falls back to centered cropping on unsupported hosts. HDR and on-screen controls are disabled while active.</string>
     <string name="title_checkbox_enable_pip">Enable Picture-in-Picture observer mode</string>
     <string name="summary_checkbox_enable_pip">Allows the stream to be viewed (but not controlled) while multitasking</string>
     <string name="title_language_list">Language</string>

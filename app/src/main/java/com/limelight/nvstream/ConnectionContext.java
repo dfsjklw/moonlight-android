@@ -26,6 +26,7 @@ public class ConnectionContext {
     
     public int negotiatedWidth, negotiatedHeight;
     public boolean negotiatedHdr;
+    public boolean hostSupportsRotationAdapt;
 
     public int negotiatedRemoteStreaming;
     public int negotiatedPacketSize;

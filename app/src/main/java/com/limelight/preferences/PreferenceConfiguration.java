@@ -66,7 +66,8 @@ public class PreferenceConfiguration {
     private static final String FLIP_FACE_BUTTONS_PREF_STRING = "checkbox_flip_face_buttons";
     private static final String TOUCHSCREEN_TRACKPAD_PREF_STRING = "checkbox_touchscreen_trackpad";
     private static final String TOUCH_MODE_PREF_STRING = "touch_mode";
-    private static final String PORTRAIT_STREAM_PREF_STRING = "checkbox_portrait_stream";
+    private static final String ROTATION_ADAPT_PREF_STRING = "checkbox_rotation_adapt";
+    private static final String LEGACY_PORTRAIT_STREAM_PREF_STRING = "checkbox_portrait_stream";
     private static final String LEGACY_PORTRAIT_ROTATION_PREF_STRING = "portrait_rotation";
     private static final String LEGACY_TOUCH_TRANSFORM_PREF_STRING = "touch_transform";
     private static final String LEGACY_PORTRAIT_MODE_PREF_STRING = "checkbox_portrait_mode";
@@ -159,7 +160,7 @@ public class PreferenceConfiguration {
     public TouchMode touchMode;
     // Derived from touchMode for compatibility with existing input handling code
     public boolean touchscreenTrackpad;
-    public boolean portraitStream;
+    public boolean rotationAdapt;
     public MoonBridge.AudioConfiguration audioConfiguration;
     public int framePacing;
     public boolean absoluteMouseMode;
@@ -629,20 +630,25 @@ public class PreferenceConfiguration {
         }
         config.touchscreenTrackpad = config.touchMode == TouchMode.TRACKPAD;
 
-        // Portrait streaming replaces the old portrait rotation list. Any direction
-        // that was selected previously now means "portrait streaming enabled".
-        boolean portraitStream = prefs.getBoolean(PORTRAIT_STREAM_PREF_STRING, false);
-        if (!prefs.contains(PORTRAIT_STREAM_PREF_STRING)) {
-            String legacyRotation = prefs.getString(LEGACY_PORTRAIT_ROTATION_PREF_STRING, "off");
-            portraitStream = "ccw".equals(legacyRotation) || "cw".equals(legacyRotation);
+        // Rotation adaptation replaces the old portrait streaming checkbox and rotation list.
+        boolean rotationAdapt = prefs.getBoolean(ROTATION_ADAPT_PREF_STRING, false);
+        if (!prefs.contains(ROTATION_ADAPT_PREF_STRING)) {
+            if (prefs.contains(LEGACY_PORTRAIT_STREAM_PREF_STRING)) {
+                rotationAdapt = prefs.getBoolean(LEGACY_PORTRAIT_STREAM_PREF_STRING, false);
+            }
+            else {
+                String legacyRotation = prefs.getString(LEGACY_PORTRAIT_ROTATION_PREF_STRING, "off");
+                rotationAdapt = "ccw".equals(legacyRotation) || "cw".equals(legacyRotation);
+            }
             prefs.edit()
-                    .putBoolean(PORTRAIT_STREAM_PREF_STRING, portraitStream)
+                    .putBoolean(ROTATION_ADAPT_PREF_STRING, rotationAdapt)
+                    .remove(LEGACY_PORTRAIT_STREAM_PREF_STRING)
                     .remove(LEGACY_PORTRAIT_ROTATION_PREF_STRING)
                     .remove(LEGACY_TOUCH_TRANSFORM_PREF_STRING)
                     .remove(LEGACY_PORTRAIT_MODE_PREF_STRING)
                     .apply();
         }
-        config.portraitStream = portraitStream;
+        config.rotationAdapt = rotationAdapt;
         config.enableLatencyToast = prefs.getBoolean(LATENCY_TOAST_PREF_STRING, DEFAULT_LATENCY_TOAST);
         config.absoluteMouseMode = prefs.getBoolean(ABSOLUTE_MOUSE_MODE_PREF_STRING, DEFAULT_ABSOLUTE_MOUSE_MODE);
         config.enableAudioFx = prefs.getBoolean(ENABLE_AUDIO_FX_PREF_STRING, DEFAULT_ENABLE_AUDIO_FX);
